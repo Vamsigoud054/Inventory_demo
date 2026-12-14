@@ -5,11 +5,15 @@ import {
   GoodsReceivedNote,
   GrnLine,
   InventoryAppState,
+  InventoryReservation,
   LedgerTransactionType,
   Product,
   PurchaseOrder,
   PurchaseReturn,
+  SalesDispatchRecord,
   SalesOrder,
+  SalesOrderHistoryEvent,
+  SalesOrderStatus,
   SalesReturn,
   StockAdjustment,
   StockBalance,
@@ -1486,27 +1490,239 @@ export function recordPurchaseReturn(
   };
 }
 
+function makeSoHistoryEvent(
+  eventType: SalesOrderHistoryEvent['eventType'],
+  newStatus: SalesOrderStatus,
+  summary: string,
+  performedBy: string,
+  previousStatus?: SalesOrderStatus,
+  details?: string
+): SalesOrderHistoryEvent {
+  return {
+    id: generateId('SOH'),
+    timestamp: new Date().toISOString(),
+    eventType,
+    previousStatus,
+    newStatus,
+    summary,
+    details,
+    performedBy,
+  };
+}
+
+export interface AvailabilityLineCheckInput {
+  productId: string;
+  warehouseId: string;
+  quantity: number;
+}
+
+export interface AvailabilityAlternativeWarehouse {
+  warehouseId: string;
+  warehouseName: string;
+  warehouseCode: string;
+  physicalQty: number;
+  reservedQty: number;
+  availableQty: number;
+}
+
+export interface AvailabilityLineResult {
+  index: number;
+  productId: string;
+  productName: string;
+  sku: string;
+  warehouseId: string;
+  warehouseName: string;
+  requestedQty: number;
+  cumulativeRequestedInWh: number;
+  physicalQty: number;
+  reservedQty: number;
+  availableQty: number;
+  trackInventory: boolean;
+  sufficient: boolean;
+  shortageQty: number;
+  alternatives: AvailabilityAlternativeWarehouse[];
+}
+
+export interface AvailabilityCheckReport {
+  ok: boolean;
+  error?: string;
+  allSufficient: boolean;
+  results: AvailabilityLineResult[];
+}
+
+export function checkSalesOrderAvailability(
+  state: InventoryAppState,
+  lines: AvailabilityLineCheckInput[]
+): AvailabilityCheckReport {
+  if (!lines || lines.length === 0) {
+    return {
+      ok: false,
+      error: 'Add at least one product line before checking availability.',
+      allSufficient: false,
+      results: [],
+    };
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (!l.productId || !l.warehouseId || !Number.isFinite(l.quantity) || l.quantity <= 0) {
+      return {
+        ok: false,
+        error: `Line ${i + 1}: select a valid product, warehouse, and quantity > 0.`,
+        allSufficient: false,
+        results: [],
+      };
+    }
+  }
+
+  // Track cumulative requested qty per (productId, warehouseId) to prevent overselling across split lines
+  const cumulativeByKey = new Map<string, number>();
+  for (const l of lines) {
+    const key = `${l.productId}::${l.warehouseId}`;
+    cumulativeByKey.set(key, (cumulativeByKey.get(key) ?? 0) + l.quantity);
+  }
+
+  const results: AvailabilityLineResult[] = lines.map((l, index) => {
+    const prod = state.products.find((p) => p.id === l.productId);
+    const wh = state.warehouses.find((w) => w.id === l.warehouseId);
+    const key = `${l.productId}::${l.warehouseId}`;
+    const cumulativeRequestedInWh = cumulativeByKey.get(key) ?? l.quantity;
+
+    if (!prod || !prod.trackInventory) {
+      return {
+        index,
+        productId: l.productId,
+        productName: prod?.name ?? 'Unknown Product',
+        sku: prod?.sku ?? '',
+        warehouseId: l.warehouseId,
+        warehouseName: wh?.name ?? 'Warehouse',
+        requestedQty: l.quantity,
+        cumulativeRequestedInWh,
+        physicalQty: 0,
+        reservedQty: 0,
+        availableQty: 0,
+        trackInventory: false,
+        sufficient: true,
+        shortageQty: 0,
+        alternatives: [],
+      };
+    }
+
+    const bal = getWarehouseBalance(state, l.productId, l.warehouseId);
+    const sufficient = bal.availableQty >= cumulativeRequestedInWh;
+    const shortageQty = Math.max(0, cumulativeRequestedInWh - bal.availableQty);
+
+    const alternatives: AvailabilityAlternativeWarehouse[] = !sufficient
+      ? state.warehouses
+          .filter((w) => w.status === 'Active' && w.id !== l.warehouseId)
+          .map((w) => {
+            const altBal = getWarehouseBalance(state, l.productId, w.id);
+            return {
+              warehouseId: w.id,
+              warehouseName: w.name,
+              warehouseCode: w.code,
+              physicalQty: altBal.physicalQty,
+              reservedQty: altBal.reservedQty,
+              availableQty: altBal.availableQty,
+            };
+          })
+          .filter((a) => a.availableQty > 0)
+          .sort((a, b) => b.availableQty - a.availableQty)
+      : [];
+
+    return {
+      index,
+      productId: l.productId,
+      productName: prod.name,
+      sku: prod.sku,
+      warehouseId: l.warehouseId,
+      warehouseName: wh?.name ?? 'Warehouse',
+      requestedQty: l.quantity,
+      cumulativeRequestedInWh,
+      physicalQty: bal.physicalQty,
+      reservedQty: bal.reservedQty,
+      availableQty: bal.availableQty,
+      trackInventory: true,
+      sufficient,
+      shortageQty,
+      alternatives,
+    };
+  });
+
+  return {
+    ok: true,
+    allSufficient: results.every((r) => r.sufficient),
+    results,
+  };
+}
+
+export interface SalesOrderDraftInput {
+  customerId: string;
+  warehouseId?: string;
+  customerReference?: string;
+  paymentTerms?: string;
+  priceListId?: string;
+  priceListName?: string;
+  orderDate: string;
+  expectedShipmentDate: string;
+  shippingCharges?: number;
+  notes: string;
+  confirmAndReserve: boolean;
+  availabilityChecked?: boolean;
+  idempotencyKey?: string;
+  lines: {
+    productId: string;
+    warehouseId: string;
+    quantity: number;
+    unit?: string;
+    unitPrice: number;
+    discountPercent: number;
+    taxPercent: number;
+  }[];
+}
+
+function computeOrderTotals(
+  lines: { quantity: number; unitPrice: number; discountPercent: number; taxPercent: number }[],
+  shippingCharges = 0
+) {
+  let subtotal = 0;
+  let discountTotal = 0;
+  let taxTotal = 0;
+  for (const l of lines) {
+    const gross = l.quantity * l.unitPrice;
+    const disc = (gross * l.discountPercent) / 100;
+    const taxable = gross - disc;
+    const tax = (taxable * l.taxPercent) / 100;
+    subtotal += gross;
+    discountTotal += disc;
+    taxTotal += tax;
+  }
+  const shipping = Math.max(0, Number(shippingCharges) || 0);
+  return {
+    subtotal,
+    discountTotal,
+    taxTotal,
+    shippingCharges: shipping,
+    grandTotal: subtotal - discountTotal + taxTotal + shipping,
+  };
+}
+
 export function createSalesOrder(
   state: InventoryAppState,
-  input: {
-    customerId: string;
-    priceListId?: string;
-    priceListName?: string;
-    orderDate: string;
-    expectedShipmentDate: string;
-    notes: string;
-    confirmAndReserve: boolean;
-    lines: {
-      productId: string;
-      warehouseId: string;
-      quantity: number;
-      unitPrice: number;
-      discountPercent: number;
-      taxPercent: number;
-    }[];
-  },
+  input: SalesOrderDraftInput,
   userName: string
 ): EngineResult {
+  if (
+    input.idempotencyKey &&
+    (state.processedIdempotencyKeys ?? []).includes(input.idempotencyKey)
+  ) {
+    return {
+      ok: false,
+      state,
+      error: 'Duplicate sales order submission prevented (idempotency check).',
+    };
+  }
+
   if (!input.customerId || input.lines.length === 0) {
     return { ok: false, state, error: 'Select a customer and add at least one product.' };
   }
@@ -1519,81 +1735,158 @@ export function createSalesOrder(
   }
 
   let nextBalances = [...state.stockBalances];
-  if (input.confirmAndReserve) {
-    for (const line of input.lines) {
-      const prod = state.products.find((p) => p.id === line.productId);
-      if (prod && prod.trackInventory) {
-        const bal = getWarehouseBalance(state, line.productId, line.warehouseId);
-        if (bal.availableQty < line.quantity) {
-          return {
-            ok: false,
-            state,
-            error: `Insufficient available stock for ${prod.name} (${bal.availableQty} available, requested ${line.quantity}).`,
-          };
-        }
-      }
-    }
-    for (const line of input.lines) {
-      const prod = state.products.find((p) => p.id === line.productId);
-      if (prod && prod.trackInventory) {
-        nextBalances = upsertStockBalance(
-          nextBalances,
-          line.productId,
-          line.warehouseId,
-          (b) => ({ ...b, reservedQty: b.reservedQty + line.quantity })
-        );
-      }
-    }
-  }
-
-  let subtotal = 0;
-  let discountTotal = 0;
-  let taxTotal = 0;
-  for (const l of input.lines) {
-    const gross = l.quantity * l.unitPrice;
-    const disc = (gross * l.discountPercent) / 100;
-    const taxable = gross - disc;
-    const tax = (taxable * l.taxPercent) / 100;
-    subtotal += gross;
-    discountTotal += disc;
-    taxTotal += tax;
-  }
+  const nextReservations = [...(state.inventoryReservations ?? [])];
 
   const orderNumber = generateSequenceNumber('SO', state.salesOrders.length);
+  const soId = generateId('SO');
+  const now = new Date().toISOString();
+  const customerName =
+    state.customers.find((c) => c.id === input.customerId)?.companyName || 'Customer';
+  const totalUnits = input.lines.reduce((s, l) => s + l.quantity, 0);
+
+  if (input.confirmAndReserve) {
+    const availReport = checkSalesOrderAvailability(state, input.lines);
+    if (!availReport.ok) {
+      return { ok: false, state, error: availReport.error || 'Invalid order lines.' };
+    }
+    const failing = availReport.results.find((r) => !r.sufficient);
+    if (failing) {
+      const altHint =
+        failing.alternatives.length > 0
+          ? ` Alternative: ${failing.alternatives[0].warehouseName} (${failing.alternatives[0].availableQty} available).`
+          : '';
+      return {
+        ok: false,
+        state,
+        error: `Insufficient available stock for ${failing.productName} at ${failing.warehouseName} (${failing.availableQty} available, ${failing.cumulativeRequestedInWh} requested).${altHint}`,
+      };
+    }
+  }
+
+  const builtLines = input.lines.map((l) => {
+    const prod = state.products.find((p) => p.id === l.productId);
+    const lineId = generateId('SOL');
+    const shouldReserve = Boolean(input.confirmAndReserve && prod?.trackInventory);
+    if (shouldReserve) {
+      nextBalances = upsertStockBalance(
+        nextBalances,
+        l.productId,
+        l.warehouseId,
+        (b) => ({ ...b, reservedQty: b.reservedQty + l.quantity })
+      );
+      nextReservations.unshift({
+        id: generateId('RES'),
+        salesOrderId: soId,
+        salesOrderNumber: orderNumber,
+        lineId,
+        productId: l.productId,
+        warehouseId: l.warehouseId,
+        reservedQty: l.quantity,
+        consumedQty: 0,
+        releasedQty: 0,
+        status: 'Active',
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    return {
+      id: lineId,
+      productId: l.productId,
+      warehouseId: l.warehouseId,
+      quantity: l.quantity,
+      pickedQty: 0,
+      reservedQty: shouldReserve ? l.quantity : 0,
+      dispatchedQty: 0,
+      unit: l.unit || prod?.unit || 'pcs',
+      unitPrice: l.unitPrice,
+      discountPercent: l.discountPercent,
+      taxPercent: l.taxPercent,
+    };
+  });
+
+  const totals = computeOrderTotals(input.lines, input.shippingCharges);
+  const initialStatus: SalesOrderStatus = input.confirmAndReserve ? 'Confirmed' : 'Draft';
+
+  const history: SalesOrderHistoryEvent[] = [
+    makeSoHistoryEvent(
+      'Order Created',
+      'Draft',
+      `Sales order ${orderNumber} created for ${customerName} (${totalUnits} unit(s)).`,
+      userName
+    ),
+  ];
+
+  if (input.availabilityChecked || input.confirmAndReserve) {
+    history.unshift(
+      makeSoHistoryEvent(
+        'Availability Checked',
+        'Draft',
+        `Warehouse stock availability verified for ${orderNumber}.`,
+        userName,
+        'Draft'
+      )
+    );
+  }
+
+  if (input.confirmAndReserve) {
+    history.unshift(
+      makeSoHistoryEvent(
+        'Order Confirmed',
+        'Confirmed',
+        `Sales order ${orderNumber} confirmed for ${customerName}.`,
+        userName,
+        'Draft'
+      )
+    );
+    history.unshift(
+      makeSoHistoryEvent(
+        'Stock Reserved',
+        'Confirmed',
+        `Reserved ${builtLines.reduce((s, l) => s + l.reservedQty, 0)} tracked unit(s) without reducing physical stock.`,
+        userName,
+        'Confirmed'
+      )
+    );
+  }
+
+  const primaryWarehouseId = input.warehouseId || input.lines[0]?.warehouseId;
+
   const so: SalesOrder = {
-    id: generateId('SO'),
+    id: soId,
     orderNumber,
     customerId: input.customerId,
+    warehouseId: primaryWarehouseId,
+    customerReference: input.customerReference?.trim() || undefined,
+    paymentTerms: input.paymentTerms || undefined,
     priceListId: input.priceListId,
     priceListName: input.priceListName,
     orderDate: input.orderDate,
     expectedShipmentDate: input.expectedShipmentDate,
-    status: input.confirmAndReserve ? 'Confirmed' : 'Draft',
-    lines: input.lines.map((l) => {
-      const prod = state.products.find((p) => p.id === l.productId);
-      return {
-        id: generateId('SOL'),
-        ...l,
-        reservedQty: input.confirmAndReserve && prod?.trackInventory ? l.quantity : 0,
-        dispatchedQty: 0,
-      };
-    }),
+    status: initialStatus,
+    fulfilmentStage: input.confirmAndReserve ? 'Pending Pick' : undefined,
+    availabilityCheckedAt: input.availabilityChecked || input.confirmAndReserve ? now : undefined,
+    availabilityCheckedBy: input.availabilityChecked || input.confirmAndReserve ? userName : undefined,
+    confirmedAt: input.confirmAndReserve ? now : undefined,
+    confirmedBy: input.confirmAndReserve ? userName : undefined,
+    dispatches: [],
+    history,
+    lines: builtLines,
     notes: input.notes,
-    subtotal,
-    discountTotal,
-    taxTotal,
-    grandTotal: subtotal - discountTotal + taxTotal,
+    subtotal: totals.subtotal,
+    discountTotal: totals.discountTotal,
+    taxTotal: totals.taxTotal,
+    shippingCharges: totals.shippingCharges,
+    grandTotal: totals.grandTotal,
     createdBy: userName,
-    createdAt: new Date().toISOString(),
+    createdAt: now,
+    updatedAt: now,
   };
 
-  const customerName =
-    state.customers.find((c) => c.id === input.customerId)?.companyName || 'Customer';
   const nextActivities = appendActivity(
     state.activities,
     input.confirmAndReserve ? 'Sales order confirmed' : 'Sales order drafted',
     `${orderNumber} created for ${customerName}${
-      input.confirmAndReserve ? ' with stock reserved.' : '.'
+      input.confirmAndReserve ? ' with stock reserved.' : ' (Draft — no stock reserved).'
     }`,
     'Sales',
     userName
@@ -1605,7 +1898,11 @@ export function createSalesOrder(
       ...state,
       salesOrders: [so, ...state.salesOrders],
       stockBalances: nextBalances,
+      inventoryReservations: nextReservations,
       activities: nextActivities,
+      processedIdempotencyKeys: input.idempotencyKey
+        ? [...(state.processedIdempotencyKeys ?? []), input.idempotencyKey]
+        : state.processedIdempotencyKeys,
     },
     message: input.confirmAndReserve
       ? `Sales Order ${orderNumber} confirmed and stock reserved.`
@@ -1613,31 +1910,215 @@ export function createSalesOrder(
   };
 }
 
-export function reserveSalesOrder(
+export function updateDraftSalesOrder(
+  state: InventoryAppState,
+  orderId: string,
+  input: SalesOrderDraftInput,
+  userName: string
+): EngineResult {
+  const existing = state.salesOrders.find((o) => o.id === orderId);
+  if (!existing) return { ok: false, state, error: 'Sales order not found.' };
+  if (existing.status !== 'Draft') {
+    return { ok: false, state, error: 'Only Draft sales orders can be edited.' };
+  }
+  if (!input.customerId || input.lines.length === 0) {
+    return { ok: false, state, error: 'Select a customer and add at least one product.' };
+  }
+  if (input.lines.some((l) => !l.productId || !l.warehouseId || l.quantity <= 0)) {
+    return {
+      ok: false,
+      state,
+      error: 'Select a product, warehouse, and quantity > 0 for every line.',
+    };
+  }
+
+  const now = new Date().toISOString();
+  const totals = computeOrderTotals(input.lines, input.shippingCharges);
+  const customerName =
+    state.customers.find((c) => c.id === input.customerId)?.companyName || 'Customer';
+
+  const updatedLines = input.lines.map((l) => {
+    const prod = state.products.find((p) => p.id === l.productId);
+    return {
+      id: generateId('SOL'),
+      productId: l.productId,
+      warehouseId: l.warehouseId,
+      quantity: l.quantity,
+      pickedQty: 0,
+      reservedQty: 0,
+      dispatchedQty: 0,
+      unit: l.unit || prod?.unit || 'pcs',
+      unitPrice: l.unitPrice,
+      discountPercent: l.discountPercent,
+      taxPercent: l.taxPercent,
+    };
+  });
+
+  const extraEvents: SalesOrderHistoryEvent[] = [
+    makeSoHistoryEvent(
+      'Order Edited',
+      'Draft',
+      `Draft order ${existing.orderNumber} updated (${updatedLines.length} line(s), ${formatMoneyNote(totals.grandTotal)}).`,
+      userName,
+      'Draft'
+    ),
+  ];
+
+  if (input.availabilityChecked) {
+    extraEvents.unshift(
+      makeSoHistoryEvent(
+        'Availability Checked',
+        'Draft',
+        `Stock availability checked while editing ${existing.orderNumber}.`,
+        userName,
+        'Draft'
+      )
+    );
+  }
+
+  const updatedOrder: SalesOrder = {
+    ...existing,
+    customerId: input.customerId,
+    warehouseId: input.warehouseId || input.lines[0]?.warehouseId,
+    customerReference: input.customerReference?.trim() || undefined,
+    paymentTerms: input.paymentTerms || undefined,
+    priceListId: input.priceListId,
+    priceListName: input.priceListName,
+    orderDate: input.orderDate,
+    expectedShipmentDate: input.expectedShipmentDate,
+    availabilityCheckedAt: input.availabilityChecked ? now : existing.availabilityCheckedAt,
+    availabilityCheckedBy: input.availabilityChecked ? userName : existing.availabilityCheckedBy,
+    lines: updatedLines,
+    notes: input.notes,
+    subtotal: totals.subtotal,
+    discountTotal: totals.discountTotal,
+    taxTotal: totals.taxTotal,
+    shippingCharges: totals.shippingCharges,
+    grandTotal: totals.grandTotal,
+    updatedAt: now,
+    history: [...extraEvents, ...(existing.history ?? [])],
+  };
+
+  let nextState: InventoryAppState = {
+    ...state,
+    salesOrders: state.salesOrders.map((o) => (o.id === orderId ? updatedOrder : o)),
+    activities: appendActivity(
+      state.activities,
+      'Sales order edited',
+      `${existing.orderNumber} draft updated for ${customerName}.`,
+      'Sales',
+      userName
+    ),
+  };
+
+  if (input.confirmAndReserve) {
+    return reserveSalesOrder(nextState, orderId, userName, input.idempotencyKey);
+  }
+
+  return {
+    ok: true,
+    state: nextState,
+    message: `Draft order ${existing.orderNumber} updated.`,
+  };
+}
+
+function formatMoneyNote(amount: number): string {
+  return `Total ${Math.round(amount * 100) / 100}`;
+}
+
+export function recordSalesOrderAvailabilityCheck(
   state: InventoryAppState,
   orderId: string,
   userName: string
 ): EngineResult {
   const so = state.salesOrders.find((o) => o.id === orderId);
   if (!so) return { ok: false, state, error: 'Sales order not found.' };
+  const report = checkSalesOrderAvailability(state, so.lines);
+  if (!report.ok) {
+    return { ok: false, state, error: report.error || 'Could not check availability.' };
+  }
+  const now = new Date().toISOString();
+  const evt = makeSoHistoryEvent(
+    'Availability Checked',
+    so.status,
+    report.allSufficient
+      ? `Availability check passed for ${so.orderNumber}.`
+      : `Availability check found stock shortages for ${so.orderNumber}.`,
+    userName,
+    so.status
+  );
+  return {
+    ok: true,
+    state: {
+      ...state,
+      salesOrders: state.salesOrders.map((o) =>
+        o.id === orderId
+          ? {
+              ...o,
+              availabilityCheckedAt: now,
+              availabilityCheckedBy: userName,
+              history: [evt, ...(o.history ?? [])],
+            }
+          : o
+      ),
+    },
+    message: report.allSufficient
+      ? `All items in ${so.orderNumber} have sufficient available stock.`
+      : `Some items in ${so.orderNumber} have insufficient stock.`,
+  };
+}
+
+export function reserveSalesOrder(
+  state: InventoryAppState,
+  orderId: string,
+  userName: string,
+  idempotencyKey?: string
+): EngineResult {
+  if (
+    idempotencyKey &&
+    (state.processedIdempotencyKeys ?? []).includes(idempotencyKey)
+  ) {
+    return {
+      ok: false,
+      state,
+      error: 'Duplicate confirmation request ignored (already processed).',
+    };
+  }
+
+  const so = state.salesOrders.find((o) => o.id === orderId);
+  if (!so) return { ok: false, state, error: 'Sales order not found.' };
   if (so.status !== 'Draft') {
     return { ok: false, state, error: 'Only draft orders can be confirmed and reserved.' };
   }
 
-  let nextBalances = [...state.stockBalances];
-  for (const line of so.lines) {
-    const prod = state.products.find((p) => p.id === line.productId);
-    if (prod && prod.trackInventory) {
-      const bal = getWarehouseBalance(state, line.productId, line.warehouseId);
-      if (bal.availableQty < line.quantity) {
-        return {
-          ok: false,
-          state,
-          error: `Insufficient available stock for ${prod.sku} (${bal.availableQty} available).`,
-        };
-      }
-    }
+  // Prevent duplicate reservations
+  const existingActiveRes = (state.inventoryReservations ?? []).some(
+    (r) => r.salesOrderId === orderId && r.status === 'Active'
+  );
+  if (existingActiveRes) {
+    return { ok: false, state, error: 'Reservations already exist for this sales order.' };
   }
+
+  const availReport = checkSalesOrderAvailability(state, so.lines);
+  if (!availReport.ok) {
+    return { ok: false, state, error: availReport.error || 'Invalid order lines.' };
+  }
+  const failing = availReport.results.find((r) => !r.sufficient);
+  if (failing) {
+    const altHint =
+      failing.alternatives.length > 0
+        ? ` Alternative: ${failing.alternatives[0].warehouseName} (${failing.alternatives[0].availableQty} available).`
+        : '';
+    return {
+      ok: false,
+      state,
+      error: `Insufficient available stock for ${failing.productName} (${failing.sku}) at ${failing.warehouseName} (${failing.availableQty} available, ${failing.cumulativeRequestedInWh} requested).${altHint}`,
+    };
+  }
+
+  const now = new Date().toISOString();
+  let nextBalances = [...state.stockBalances];
+  const nextReservations = [...(state.inventoryReservations ?? [])];
 
   const nextLines = so.lines.map((line) => {
     const prod = state.products.find((p) => p.id === line.productId);
@@ -1648,15 +2129,52 @@ export function reserveSalesOrder(
         line.warehouseId,
         (b) => ({ ...b, reservedQty: b.reservedQty + line.quantity })
       );
+      nextReservations.unshift({
+        id: generateId('RES'),
+        salesOrderId: so.id,
+        salesOrderNumber: so.orderNumber,
+        lineId: line.id,
+        productId: line.productId,
+        warehouseId: line.warehouseId,
+        reservedQty: line.quantity,
+        consumedQty: 0,
+        releasedQty: 0,
+        status: 'Active',
+        createdAt: now,
+        updatedAt: now,
+      });
       return { ...line, reservedQty: line.quantity };
     }
     return line;
   });
 
+  const reservedTotal = nextLines.reduce((s, l) => s + l.reservedQty, 0);
+  const availEvt = makeSoHistoryEvent(
+    'Availability Checked',
+    'Draft',
+    `Warehouse stock availability rechecked for ${so.orderNumber}.`,
+    userName,
+    'Draft'
+  );
+  const confirmEvt = makeSoHistoryEvent(
+    'Order Confirmed',
+    'Confirmed',
+    `${so.orderNumber} confirmed.`,
+    userName,
+    'Draft'
+  );
+  const reserveEvt = makeSoHistoryEvent(
+    'Stock Reserved',
+    'Confirmed',
+    `Reserved ${reservedTotal} tracked unit(s) across warehouse inventory.`,
+    userName,
+    'Confirmed'
+  );
+
   const nextActivities = appendActivity(
     state.activities,
     'Sales order confirmed',
-    `${so.orderNumber} confirmed and inventory reserved.`,
+    `${so.orderNumber} confirmed and ${reservedTotal} unit(s) reserved.`,
     'Sales',
     userName
   );
@@ -1666,51 +2184,462 @@ export function reserveSalesOrder(
     state: {
       ...state,
       salesOrders: state.salesOrders.map((o) =>
-        o.id === orderId ? { ...o, status: 'Confirmed', lines: nextLines } : o
+        o.id === orderId
+          ? {
+              ...o,
+              status: 'Confirmed',
+              fulfilmentStage: 'Pending Pick',
+              availabilityCheckedAt: now,
+              availabilityCheckedBy: userName,
+              confirmedAt: now,
+              confirmedBy: userName,
+              updatedAt: now,
+              lines: nextLines,
+              history: [reserveEvt, confirmEvt, availEvt, ...(o.history ?? [])],
+            }
+          : o
       ),
       stockBalances: nextBalances,
+      inventoryReservations: nextReservations,
+      activities: nextActivities,
+      processedIdempotencyKeys: idempotencyKey
+        ? [...(state.processedIdempotencyKeys ?? []), idempotencyKey]
+        : state.processedIdempotencyKeys,
+    },
+    message: `${so.orderNumber} confirmed and ${reservedTotal} unit(s) reserved.`,
+  };
+}
+
+export function startPickingSalesOrder(
+  state: InventoryAppState,
+  orderId: string,
+  userName: string
+): EngineResult {
+  const so = state.salesOrders.find((o) => o.id === orderId);
+  if (!so) return { ok: false, state, error: 'Sales order not found.' };
+  if (
+    so.status !== 'Confirmed' &&
+    so.status !== 'Partially Dispatched' &&
+    so.status !== 'Partially Fulfilled'
+  ) {
+    return {
+      ok: false,
+      state,
+      error: 'Only Confirmed or Partially Dispatched orders can start picking.',
+    };
+  }
+
+  const now = new Date().toISOString();
+  const evt = makeSoHistoryEvent(
+    'Picking Started',
+    'Picking',
+    `Warehouse picking started for ${so.orderNumber}.`,
+    userName,
+    so.status
+  );
+
+  const nextActivities = appendActivity(
+    state.activities,
+    'Sales order picking started',
+    `${so.orderNumber} picking initiated.`,
+    'Sales',
+    userName
+  );
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      salesOrders: state.salesOrders.map((o) =>
+        o.id === orderId
+          ? {
+              ...o,
+              status: 'Picking',
+              fulfilmentStage: 'Picking',
+              pickingStartedAt: o.pickingStartedAt ?? now,
+              pickingStartedBy: o.pickingStartedBy ?? userName,
+              updatedAt: now,
+              history: [evt, ...(o.history ?? [])],
+            }
+          : o
+      ),
       activities: nextActivities,
     },
-    message: `Stock reserved for ${so.orderNumber}.`,
+    message: `Picking started for ${so.orderNumber}.`,
   };
+}
+
+export function recordPickingSalesOrder(
+  state: InventoryAppState,
+  orderId: string,
+  pickedQuantities: Record<string, number>,
+  completePicking: boolean,
+  userName: string
+): EngineResult {
+  const so = state.salesOrders.find((o) => o.id === orderId);
+  if (!so) return { ok: false, state, error: 'Sales order not found.' };
+  if (
+    so.status !== 'Confirmed' &&
+    so.status !== 'Picking' &&
+    so.status !== 'Partially Dispatched' &&
+    so.status !== 'Partially Fulfilled'
+  ) {
+    return {
+      ok: false,
+      state,
+      error: 'Order must be Confirmed, Picking, or Partially Dispatched to record picked quantities.',
+    };
+  }
+
+  for (const line of so.lines) {
+    const outstanding = Math.max(0, line.quantity - line.dispatchedQty);
+    const val = pickedQuantities[line.id] ?? line.pickedQty ?? 0;
+    if (!Number.isFinite(val) || val < 0) {
+      return { ok: false, state, error: 'Picked quantity cannot be negative.' };
+    }
+    if (val > outstanding) {
+      const prod = state.products.find((p) => p.id === line.productId);
+      return {
+        ok: false,
+        state,
+        error: `Picked quantity for ${prod?.name ?? 'item'} (${val}) cannot exceed outstanding order quantity (${outstanding}).`,
+      };
+    }
+  }
+
+  const nextLines = so.lines.map((line) => {
+    const outstanding = Math.max(0, line.quantity - line.dispatchedQty);
+    const nextPicked =
+      pickedQuantities[line.id] !== undefined
+        ? Math.max(0, Math.min(outstanding, pickedQuantities[line.id]))
+        : line.pickedQty ?? 0;
+    return {
+      ...line,
+      pickedQty: nextPicked,
+    };
+  });
+
+  const totalPicked = nextLines.reduce((s, l) => s + (l.pickedQty ?? 0), 0);
+  const totalOutstanding = nextLines.reduce(
+    (s, l) => s + Math.max(0, l.quantity - l.dispatchedQty),
+    0
+  );
+
+  if (completePicking && totalPicked === 0) {
+    return {
+      ok: false,
+      state,
+      error: 'Enter picked quantity > 0 for at least one item before completing picking.',
+    };
+  }
+
+  const now = new Date().toISOString();
+  const extraEvents: SalesOrderHistoryEvent[] = [];
+  if (so.status !== 'Picking') {
+    extraEvents.push(
+      makeSoHistoryEvent(
+        'Picking Started',
+        'Picking',
+        `Warehouse picking started for ${so.orderNumber}.`,
+        userName,
+        so.status
+      )
+    );
+  }
+  if (completePicking) {
+    extraEvents.unshift(
+      makeSoHistoryEvent(
+        'Picking Completed',
+        'Picking',
+        `Picked ${totalPicked}/${totalOutstanding} outstanding unit(s) for ${so.orderNumber}.`,
+        userName,
+        'Picking'
+      )
+    );
+  }
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      salesOrders: state.salesOrders.map((o) =>
+        o.id === orderId
+          ? {
+              ...o,
+              status: 'Picking',
+              fulfilmentStage: completePicking ? 'Picked' : 'Picking',
+              pickingStartedAt: o.pickingStartedAt ?? now,
+              pickingStartedBy: o.pickingStartedBy ?? userName,
+              pickedAt: completePicking ? now : o.pickedAt,
+              pickedBy: completePicking ? userName : o.pickedBy,
+              updatedAt: now,
+              lines: nextLines,
+              history: [...extraEvents, ...(o.history ?? [])],
+            }
+          : o
+      ),
+      activities: appendActivity(
+        state.activities,
+        completePicking ? 'Sales order picking completed' : 'Sales order picking updated',
+        `${so.orderNumber}: ${totalPicked}/${totalOutstanding} unit(s) picked.`,
+        'Sales',
+        userName
+      ),
+    },
+    message: completePicking
+      ? `Picking completed for ${so.orderNumber} (${totalPicked} unit(s)).`
+      : `Saved pick progress for ${so.orderNumber}.`,
+  };
+}
+
+export function pickSalesOrder(
+  state: InventoryAppState,
+  orderId: string,
+  userName: string
+): EngineResult {
+  const so = state.salesOrders.find((o) => o.id === orderId);
+  if (!so) return { ok: false, state, error: 'Sales order not found.' };
+  const fullPick: Record<string, number> = {};
+  for (const l of so.lines) {
+    fullPick[l.id] = Math.max(0, l.quantity - l.dispatchedQty);
+  }
+  return recordPickingSalesOrder(state, orderId, fullPick, true, userName);
+}
+
+export function packSalesOrder(
+  state: InventoryAppState,
+  orderId: string,
+  details: {
+    packageCount?: number;
+    carrierName?: string;
+    trackingNumber?: string;
+    remarks?: string;
+  },
+  userName: string
+): EngineResult {
+  const so = state.salesOrders.find((o) => o.id === orderId);
+  if (!so) return { ok: false, state, error: 'Sales order not found.' };
+  if (
+    so.status !== 'Confirmed' &&
+    so.status !== 'Picking' &&
+    so.status !== 'Packed' &&
+    so.status !== 'Partially Dispatched' &&
+    so.status !== 'Partially Fulfilled'
+  ) {
+    return {
+      ok: false,
+      state,
+      error: 'Order must be Confirmed, Picking, or Partially Dispatched to pack.',
+    };
+  }
+
+  const totalPicked = so.lines.reduce((s, l) => s + (l.pickedQty ?? 0), 0);
+  const nextLines =
+    totalPicked > 0
+      ? so.lines
+      : so.lines.map((l) => ({
+          ...l,
+          pickedQty: Math.max(0, l.quantity - l.dispatchedQty),
+        }));
+
+  const now = new Date().toISOString();
+  const pkgCount = Math.max(1, Number(details.packageCount) || 1);
+  const carrier = details.carrierName?.trim() || undefined;
+  const tracking = details.trackingNumber?.trim() || undefined;
+  const remarks = details.remarks?.trim() || undefined;
+  const detailText = [
+    `${pkgCount} package(s)`,
+    carrier ? `Carrier: ${carrier}` : null,
+    tracking ? `Tracking: ${tracking}` : null,
+    remarks ? `Remarks: ${remarks}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const evt = makeSoHistoryEvent(
+    'Packing Completed',
+    'Packed',
+    `${so.orderNumber} packed and verified for dispatch.`,
+    userName,
+    so.status,
+    detailText
+  );
+
+  const nextActivities = appendActivity(
+    state.activities,
+    'Sales order packed',
+    `${so.orderNumber} packed (${detailText}).`,
+    'Sales',
+    userName
+  );
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      salesOrders: state.salesOrders.map((o) =>
+        o.id === orderId
+          ? {
+              ...o,
+              status: 'Packed',
+              fulfilmentStage: 'Packed',
+              pickingStartedAt: o.pickingStartedAt ?? now,
+              pickingStartedBy: o.pickingStartedBy ?? userName,
+              pickedAt: o.pickedAt ?? now,
+              pickedBy: o.pickedBy ?? userName,
+              packedAt: now,
+              packedBy: userName,
+              packageCount: pkgCount,
+              carrierName: carrier ?? o.carrierName,
+              trackingNumber: tracking ?? o.trackingNumber,
+              packingRemarks: remarks,
+              updatedAt: now,
+              lines: nextLines,
+              history: [evt, ...(o.history ?? [])],
+            }
+          : o
+      ),
+      activities: nextActivities,
+    },
+    message: `${so.orderNumber} marked as Packed and ready for dispatch.`,
+  };
+}
+
+export interface DispatchSalesOrderInput {
+  dispatchQuantities: Record<string, number>;
+  dispatchDate?: string;
+  warehouseId?: string;
+  courierName?: string;
+  trackingNumber?: string;
+  remarks?: string;
+  idempotencyKey?: string;
 }
 
 export function dispatchSalesOrder(
   state: InventoryAppState,
   orderId: string,
-  dispatchQuantities: Record<string, number>,
+  dispatchInput: DispatchSalesOrderInput | Record<string, number>,
   userName: string
 ): EngineResult {
-  const so = state.salesOrders.find((o) => o.id === orderId);
-  if (!so) return { ok: false, state, error: 'Sales order not found.' };
-  if (so.status !== 'Confirmed' && so.status !== 'Partially Fulfilled') {
+  const normalized: DispatchSalesOrderInput =
+    'dispatchQuantities' in dispatchInput &&
+    typeof dispatchInput.dispatchQuantities === 'object'
+      ? (dispatchInput as DispatchSalesOrderInput)
+      : { dispatchQuantities: dispatchInput as Record<string, number> };
+
+  if (
+    normalized.idempotencyKey &&
+    (state.processedIdempotencyKeys ?? []).includes(normalized.idempotencyKey)
+  ) {
     return {
       ok: false,
       state,
-      error: 'Sales order must be Confirmed or Partially Fulfilled to dispatch.',
+      error: 'Duplicate dispatch transaction prevented (idempotency check).',
     };
   }
 
+  const so = state.salesOrders.find((o) => o.id === orderId);
+  if (!so) return { ok: false, state, error: 'Sales order not found.' };
+  if (
+    so.status !== 'Confirmed' &&
+    so.status !== 'Picking' &&
+    so.status !== 'Packed' &&
+    so.status !== 'Partially Dispatched' &&
+    so.status !== 'Partially Fulfilled'
+  ) {
+    return {
+      ok: false,
+      state,
+      error: 'Sales order must be Confirmed, Picking, Packed, or Partially Dispatched to dispatch.',
+    };
+  }
+
+  const dispatchDate = normalized.dispatchDate || todayIsoDate();
+  const courierName = normalized.courierName?.trim() || so.carrierName || '';
+  const trackingNumber = normalized.trackingNumber?.trim() || so.trackingNumber || '';
+  const remarks = normalized.remarks?.trim() || '';
+
+  // Step 1: Validate all requested dispatch quantities atomically before mutating anything
+  let requestedTotal = 0;
+  for (const line of so.lines) {
+    const remainingOrderQty = Math.max(0, line.quantity - line.dispatchedQty);
+    if (remainingOrderQty === 0) continue;
+    const reqDispatch =
+      normalized.dispatchQuantities[line.id] !== undefined
+        ? Number(normalized.dispatchQuantities[line.id])
+        : remainingOrderQty;
+
+    if (!Number.isFinite(reqDispatch) || reqDispatch < 0) {
+      return { ok: false, state, error: 'Dispatch quantity cannot be negative.' };
+    }
+    if (reqDispatch === 0) continue;
+    if (reqDispatch > remainingOrderQty) {
+      return {
+        ok: false,
+        state,
+        error: `Dispatch quantity (${reqDispatch}) exceeds remaining order quantity (${remainingOrderQty}).`,
+      };
+    }
+
+    const prod = state.products.find((p) => p.id === line.productId);
+    if (prod && prod.trackInventory) {
+      if (reqDispatch > line.reservedQty) {
+        return {
+          ok: false,
+          state,
+          error: `Cannot dispatch ${reqDispatch} unit(s) of ${prod.name}: exceeds remaining reserved quantity (${line.reservedQty}).`,
+        };
+      }
+      const bal = getWarehouseBalance(state, line.productId, line.warehouseId);
+      if (bal.physicalQty < reqDispatch) {
+        return {
+          ok: false,
+          state,
+          error: `Insufficient physical stock for ${prod.name} (${bal.physicalQty} on hand, ${reqDispatch} requested).`,
+        };
+      }
+    }
+    requestedTotal += reqDispatch;
+  }
+
+  if (requestedTotal === 0) {
+    return {
+      ok: false,
+      state,
+      error: 'Enter dispatch quantity > 0 for at least one line.',
+    };
+  }
+
+  // Step 2: Apply atomic stock, reservation, outward, ledger, and order updates
+  const existingDispatchesCount =
+    (state.salesDispatches ?? []).length ||
+    state.salesOrders.reduce((sum, o) => sum + (o.dispatches?.length ?? 0), 0);
+  const dispatchNumber = generateSequenceNumber('DSP', existingDispatchesCount);
+  const now = new Date().toISOString();
+
   let nextBalances = [...state.stockBalances];
   let nextLedger = [...state.stockLedger];
-  let dispatchedAny = 0;
+  const nextOutwards = [...state.outwards];
+  const nextReservations = [...(state.inventoryReservations ?? [])];
+  const dispatchLines: {
+    lineId: string;
+    productId: string;
+    warehouseId: string;
+    dispatchedQty: number;
+  }[] = [];
 
   const nextLines = so.lines.map((line) => {
     const remaining = Math.max(0, line.quantity - line.dispatchedQty);
     if (remaining === 0) return line;
     const reqDispatch =
-      dispatchQuantities[line.id] !== undefined
-        ? Math.max(0, Math.min(remaining, dispatchQuantities[line.id]))
+      normalized.dispatchQuantities[line.id] !== undefined
+        ? Number(normalized.dispatchQuantities[line.id])
         : remaining;
 
-    if (reqDispatch === 0) return line;
+    if (reqDispatch <= 0) return line;
 
     const prod = state.products.find((p) => p.id === line.productId);
     if (prod && prod.trackInventory) {
-      const bal = getWarehouseBalance(nextBalances ? { ...state, stockBalances: nextBalances } : state, line.productId, line.warehouseId);
-      if (bal.physicalQty < reqDispatch) {
-        return line;
-      }
       const releaseFromReserved = Math.min(line.reservedQty, reqDispatch);
       nextBalances = upsertStockBalance(
         nextBalances,
@@ -1722,8 +2651,52 @@ export function dispatchSalesOrder(
           reservedQty: Math.max(0, b.reservedQty - releaseFromReserved),
         })
       );
+
+      // Update reservation record
+      for (let i = 0; i < nextReservations.length; i++) {
+        const res = nextReservations[i];
+        if (
+          res.salesOrderId === so.id &&
+          res.lineId === line.id &&
+          (res.status === 'Active' || res.status === 'Partially Consumed')
+        ) {
+          const nextConsumed = res.consumedQty + releaseFromReserved;
+          const fullyConsumed = nextConsumed + res.releasedQty >= res.reservedQty;
+          nextReservations[i] = {
+            ...res,
+            consumedQty: nextConsumed,
+            status: fullyConsumed ? 'Consumed' : 'Partially Consumed',
+            updatedAt: now,
+          };
+        }
+      }
+
+      // Create Stock Outward record
+      const outwardNumber = generateSequenceNumber('OUT', nextOutwards.length);
+      nextOutwards.unshift({
+        id: generateId('OUT'),
+        outwardNumber,
+        productId: prod.id,
+        warehouseId: line.warehouseId,
+        quantity: reqDispatch,
+        reason: 'Sales Order Dispatch',
+        referenceDocument: `${dispatchNumber} (${so.orderNumber})`,
+        outwardDate: dispatchDate,
+        remarks:
+          [
+            courierName ? `Courier: ${courierName}` : null,
+            trackingNumber ? `Tracking: ${trackingNumber}` : null,
+            remarks || null,
+          ]
+            .filter(Boolean)
+            .join(' · ') || `Dispatched for ${so.orderNumber}`,
+        recordedBy: userName,
+        createdAt: now,
+      });
+
+      // Create Stock Ledger entry
       nextLedger = appendLedgerEntry(nextLedger, nextBalances, {
-        date: todayIsoDate(),
+        date: dispatchDate,
         product: prod,
         transactionType: 'SALES_DISPATCH',
         referenceNumber: so.orderNumber,
@@ -1732,33 +2705,69 @@ export function dispatchSalesOrder(
         qtyOut: reqDispatch,
         unitCost: prod.costPrice,
         responsibleUser: userName,
-        notes: 'Dispatched against sales order',
+        notes: `${dispatchNumber}${courierName ? ` · ${courierName}` : ''}`,
       });
     }
 
-    dispatchedAny += reqDispatch;
+    dispatchLines.push({
+      lineId: line.id,
+      productId: line.productId,
+      warehouseId: line.warehouseId,
+      dispatchedQty: reqDispatch,
+    });
+
+    const newDispatchedQty = line.dispatchedQty + reqDispatch;
+    const newRemaining = Math.max(0, line.quantity - newDispatchedQty);
     return {
       ...line,
-      dispatchedQty: line.dispatchedQty + reqDispatch,
+      dispatchedQty: newDispatchedQty,
       reservedQty: Math.max(0, line.reservedQty - reqDispatch),
+      pickedQty: Math.min(line.pickedQty ?? 0, newRemaining),
     };
   });
 
-  if (dispatchedAny === 0) {
-    return {
-      ok: false,
-      state,
-      error: 'Enter dispatch quantity > 0 and ensure sufficient physical stock.',
-    };
-  }
+  const dispatchRecord: SalesDispatchRecord = {
+    id: generateId('DSP'),
+    dispatchNumber,
+    salesOrderId: so.id,
+    salesOrderNumber: so.orderNumber,
+    warehouseId: normalized.warehouseId || dispatchLines[0]?.warehouseId || so.warehouseId || '',
+    dispatchDate,
+    courierName,
+    trackingNumber,
+    remarks,
+    lines: dispatchLines,
+    dispatchedBy: userName,
+    createdAt: now,
+    idempotencyKey: normalized.idempotencyKey,
+  };
 
   const allDispatched = nextLines.every((l) => l.dispatchedQty >= l.quantity);
-  const nextStatus = allDispatched ? 'Fulfilled' : 'Partially Fulfilled';
+  const nextStatus: SalesOrderStatus = allDispatched ? 'Dispatched' : 'Partially Dispatched';
+  const nextStage = allDispatched ? 'Dispatched' : 'Partially Dispatched';
+  const dispatchDetail = [
+    `Dispatch #${dispatchNumber}`,
+    `${requestedTotal} unit(s)`,
+    courierName ? `Courier: ${courierName}` : null,
+    trackingNumber ? `Tracking: ${trackingNumber}` : null,
+    remarks ? `Remarks: ${remarks}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const evt = makeSoHistoryEvent(
+    allDispatched ? 'Dispatched' : 'Partially Dispatched',
+    nextStatus,
+    `${dispatchNumber} dispatched ${requestedTotal} unit(s) (${nextStatus}).`,
+    userName,
+    so.status,
+    dispatchDetail
+  );
 
   const nextActivities = appendActivity(
     state.activities,
-    allDispatched ? 'Sales order fulfilled' : 'Sales order partially fulfilled',
-    `${so.orderNumber} dispatched ${dispatchedAny} unit(s) (${nextStatus}).`,
+    allDispatched ? 'Sales order dispatched' : 'Sales order partially dispatched',
+    `${so.orderNumber} (${dispatchNumber}) dispatched ${requestedTotal} unit(s).`,
     'Sales',
     userName
   );
@@ -1768,30 +2777,117 @@ export function dispatchSalesOrder(
     state: {
       ...state,
       salesOrders: state.salesOrders.map((o) =>
-        o.id === orderId ? { ...o, status: nextStatus, lines: nextLines } : o
+        o.id === orderId
+          ? {
+              ...o,
+              status: nextStatus,
+              fulfilmentStage: nextStage,
+              carrierName: courierName || o.carrierName,
+              trackingNumber: trackingNumber || o.trackingNumber,
+              dispatchedAt: now,
+              updatedAt: now,
+              lines: nextLines,
+              dispatches: [dispatchRecord, ...(o.dispatches ?? [])],
+              history: [evt, ...(o.history ?? [])],
+            }
+          : o
       ),
+      salesDispatches: [dispatchRecord, ...(state.salesDispatches ?? [])],
       stockBalances: nextBalances,
+      inventoryReservations: nextReservations,
+      outwards: nextOutwards,
       stockLedger: nextLedger,
       activities: nextActivities,
+      processedIdempotencyKeys: normalized.idempotencyKey
+        ? [...(state.processedIdempotencyKeys ?? []), normalized.idempotencyKey]
+        : state.processedIdempotencyKeys,
     },
-    message: `${so.orderNumber} updated to ${nextStatus}.`,
+    message: `${dispatchNumber} dispatched ${requestedTotal} unit(s). Order status: ${nextStatus}.`,
+  };
+}
+
+export function deliverSalesOrder(
+  state: InventoryAppState,
+  orderId: string,
+  userName: string,
+  remarks?: string
+): EngineResult {
+  const so = state.salesOrders.find((o) => o.id === orderId);
+  if (!so) return { ok: false, state, error: 'Sales order not found.' };
+  if (so.status !== 'Dispatched' && so.status !== 'Fulfilled') {
+    return { ok: false, state, error: 'Only Dispatched orders can be marked as Delivered.' };
+  }
+
+  const now = new Date().toISOString();
+  const cleanRemarks = remarks?.trim() || undefined;
+  const evt = makeSoHistoryEvent(
+    'Delivered',
+    'Delivered',
+    `${so.orderNumber} marked as Delivered to customer.`,
+    userName,
+    so.status,
+    cleanRemarks
+  );
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      salesOrders: state.salesOrders.map((o) =>
+        o.id === orderId
+          ? {
+              ...o,
+              status: 'Delivered',
+              fulfilmentStage: 'Delivered',
+              deliveredAt: now,
+              deliveredBy: userName,
+              updatedAt: now,
+              history: [evt, ...(o.history ?? [])],
+            }
+          : o
+      ),
+      activities: appendActivity(
+        state.activities,
+        'Sales order delivered',
+        `${so.orderNumber} delivered to customer.`,
+        'Sales',
+        userName
+      ),
+    },
+    message: `${so.orderNumber} marked as Delivered.`,
   };
 }
 
 export function cancelSalesOrder(
   state: InventoryAppState,
   orderId: string,
-  userName: string
+  userName: string,
+  reason?: string
 ): EngineResult {
   const so = state.salesOrders.find((o) => o.id === orderId);
   if (!so) return { ok: false, state, error: 'Sales order not found.' };
-  if (so.status === 'Fulfilled' || so.status === 'Cancelled') {
-    return { ok: false, state, error: 'Fulfilled or already cancelled orders cannot be cancelled.' };
+  if (
+    so.status === 'Fulfilled' ||
+    so.status === 'Dispatched' ||
+    so.status === 'Delivered' ||
+    so.status === 'Cancelled'
+  ) {
+    return {
+      ok: false,
+      state,
+      error: 'Dispatched, Delivered, or already Cancelled orders cannot be cancelled.',
+    };
   }
 
+  const now = new Date().toISOString();
+  let releasedUnits = 0;
   let nextBalances = [...state.stockBalances];
+  const nextReservations = [...(state.inventoryReservations ?? [])];
+
+  // Preserves dispatchedQty on partially dispatched orders; only releases remaining reservedQty!
   const nextLines = so.lines.map((line) => {
     if (line.reservedQty > 0) {
+      releasedUnits += line.reservedQty;
       nextBalances = upsertStockBalance(
         nextBalances,
         line.productId,
@@ -1801,14 +2897,54 @@ export function cancelSalesOrder(
           reservedQty: Math.max(0, b.reservedQty - line.reservedQty),
         })
       );
+      for (let i = 0; i < nextReservations.length; i++) {
+        const res = nextReservations[i];
+        if (
+          res.salesOrderId === so.id &&
+          res.lineId === line.id &&
+          (res.status === 'Active' || res.status === 'Partially Consumed')
+        ) {
+          nextReservations[i] = {
+            ...res,
+            releasedQty: res.releasedQty + line.reservedQty,
+            status: 'Released',
+            updatedAt: now,
+          };
+        }
+      }
     }
     return { ...line, reservedQty: 0 };
   });
 
+  const cleanReason = reason?.trim() || undefined;
+  const dispatchedKept = nextLines.reduce((s, l) => s + l.dispatchedQty, 0);
+  const cancelEvt = makeSoHistoryEvent(
+    'Order Cancelled',
+    'Cancelled',
+    `${so.orderNumber} cancelled${dispatchedKept > 0 ? ` (${dispatchedKept} already-dispatched unit(s) preserved)` : ''}.`,
+    userName,
+    so.status,
+    cleanReason ? `Reason: ${cleanReason}` : undefined
+  );
+
+  const newEvents: SalesOrderHistoryEvent[] = [cancelEvt];
+  if (releasedUnits > 0) {
+    newEvents.unshift(
+      makeSoHistoryEvent(
+        'Reservation Released',
+        'Cancelled',
+        `Released ${releasedUnits} reserved unit(s) back to warehouse available stock.`,
+        userName,
+        'Cancelled',
+        cleanReason ? `Reason: ${cleanReason}` : undefined
+      )
+    );
+  }
+
   const nextActivities = appendActivity(
     state.activities,
     'Sales order cancelled',
-    `${so.orderNumber} cancelled and reserved stock released.`,
+    `${so.orderNumber} cancelled${releasedUnits > 0 ? ` and ${releasedUnits} reserved unit(s) released` : ''}.`,
     'Sales',
     userName
   );
@@ -1818,12 +2954,27 @@ export function cancelSalesOrder(
     state: {
       ...state,
       salesOrders: state.salesOrders.map((o) =>
-        o.id === orderId ? { ...o, status: 'Cancelled', lines: nextLines } : o
+        o.id === orderId
+          ? {
+              ...o,
+              status: 'Cancelled',
+              cancelledAt: now,
+              cancelledBy: userName,
+              cancelReason: cleanReason,
+              updatedAt: now,
+              lines: nextLines,
+              history: [...newEvents, ...(o.history ?? [])],
+            }
+          : o
       ),
       stockBalances: nextBalances,
+      inventoryReservations: nextReservations,
       activities: nextActivities,
     },
-    message: `${so.orderNumber} cancelled and reservations released.`,
+    message:
+      releasedUnits > 0
+        ? `${so.orderNumber} cancelled and ${releasedUnits} reserved unit(s) released.`
+        : `${so.orderNumber} cancelled.`,
   };
 }
 

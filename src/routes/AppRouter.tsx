@@ -15,7 +15,11 @@ import { StockAdjustmentsPage } from '../modules/inventory/StockAdjustmentsPage'
 import { StockInwardPage } from '../modules/inventory/StockInwardPage';
 import { StockOutwardPage } from '../modules/inventory/StockOutwardPage';
 import { StockLedgerPage } from '../modules/inventory/StockLedgerPage';
-import { SalesOrdersPage } from '../modules/sales/SalesOrdersPage';
+import { SalesOrderListPage } from '../modules/sales/SalesOrderListPage';
+import { CreateSalesOrderPage } from '../modules/sales/CreateSalesOrderPage';
+import { SalesOrderDetailsPage } from '../modules/sales/SalesOrderDetailsPage';
+import { OrderFulfilmentPage } from '../modules/sales/OrderFulfilmentPage';
+import { SalesOrderHistoryPage } from '../modules/sales/SalesOrderHistoryPage';
 import { CustomersPage } from '../modules/sales/CustomersPage';
 import { SalesReturnsPage } from '../modules/sales/SalesReturnsPage';
 import { PurchaseOrdersPage } from '../modules/purchases/PurchaseOrdersPage';
@@ -61,7 +65,16 @@ export const AppRouter: React.FC = () => {
       case 'stock-ledger':
         return <StockLedgerPage />;
       case 'sales-orders':
-        return <SalesOrdersPage />;
+      case 'sales-order-list':
+        return <SalesOrderListPage />;
+      case 'sales-order-create':
+        return <CreateSalesOrderPage />;
+      case 'sales-order-details':
+        return <SalesOrderDetailsPage />;
+      case 'sales-order-fulfilment':
+        return <OrderFulfilmentPage />;
+      case 'sales-order-history':
+        return <SalesOrderHistoryPage />;
       case 'customers':
         return <CustomersPage />;
       case 'sales-returns':

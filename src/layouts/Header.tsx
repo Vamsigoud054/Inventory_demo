@@ -315,7 +315,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenMobileSidebar }) => {
                   [
                     { label: 'New Product', route: 'product-form' as RouteId, module: 'product-master' as AppModule },
                     { label: 'New Purchase Order', route: 'purchase-orders' as RouteId, module: 'purchases' as AppModule },
-                    { label: 'New Sales Order', route: 'sales-orders' as RouteId, module: 'sales' as AppModule },
+                    { label: 'New Sales Order', route: 'sales-order-create' as RouteId, module: 'sales' as AppModule },
                     { label: 'New Stock Transfer', route: 'stock-transfers' as RouteId, module: 'inventory' as AppModule },
                     { label: 'Record Stock Inward', route: 'stock-inward' as RouteId, module: 'inventory' as AppModule },
                     { label: 'Record Stock Outward', route: 'stock-outward' as RouteId, module: 'inventory' as AppModule },

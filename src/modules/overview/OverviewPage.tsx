@@ -208,7 +208,13 @@ export const OverviewPage: React.FC = () => {
   const pendingSOs = useMemo(
     () =>
       state.salesOrders
-        .filter((so) => so.status !== 'Fulfilled' && so.status !== 'Cancelled')
+        .filter(
+          (so) =>
+            so.status !== 'Fulfilled' &&
+            so.status !== 'Dispatched' &&
+            so.status !== 'Delivered' &&
+            so.status !== 'Cancelled'
+        )
         .slice(0, 5),
     [state.salesOrders]
   );

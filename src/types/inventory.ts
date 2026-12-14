@@ -16,6 +16,11 @@ export type RouteId =
   | 'stock-outward'
   | 'stock-ledger'
   | 'sales-orders'
+  | 'sales-order-list'
+  | 'sales-order-create'
+  | 'sales-order-details'
+  | 'sales-order-fulfilment'
+  | 'sales-order-history'
   | 'customers'
   | 'sales-returns'
   | 'purchase-orders'
@@ -420,17 +425,103 @@ export interface Customer {
 export type SalesOrderStatus =
   | 'Draft'
   | 'Confirmed'
+  | 'Picking'
+  | 'Packed'
+  | 'Partially Dispatched'
+  | 'Dispatched'
+  | 'Delivered'
+  | 'Cancelled'
   | 'Partially Fulfilled'
-  | 'Fulfilled'
-  | 'Cancelled';
+  | 'Fulfilled';
+
+export type SalesOrderFulfilmentStage =
+  | 'Pending Pick'
+  | 'Picking'
+  | 'Picked'
+  | 'Packed'
+  | 'Partially Dispatched'
+  | 'Dispatched'
+  | 'Delivered';
+
+export type SalesOrderHistoryEventType =
+  | 'Order Created'
+  | 'Order Edited'
+  | 'Availability Checked'
+  | 'Order Confirmed'
+  | 'Stock Reserved'
+  | 'Picking Started'
+  | 'Picking Completed'
+  | 'Packing Completed'
+  | 'Partially Dispatched'
+  | 'Dispatched'
+  | 'Delivered'
+  | 'Order Cancelled'
+  | 'Reservation Released'
+  | 'Created'
+  | 'Confirmed'
+  | 'Picked'
+  | 'Packed'
+  | 'Cancelled'
+  | 'Status Change';
+
+export interface SalesOrderHistoryEvent {
+  id: string;
+  timestamp: string;
+  eventType: SalesOrderHistoryEventType;
+  previousStatus?: SalesOrderStatus;
+  newStatus: SalesOrderStatus;
+  summary: string;
+  details?: string;
+  performedBy: string;
+}
+
+export interface SalesOrderDispatchLine {
+  lineId: string;
+  productId: string;
+  warehouseId: string;
+  dispatchedQty: number;
+}
+
+export interface SalesDispatchRecord {
+  id: string;
+  dispatchNumber: string;
+  salesOrderId: string;
+  salesOrderNumber: string;
+  warehouseId: string;
+  dispatchDate: string;
+  courierName: string;
+  trackingNumber: string;
+  remarks: string;
+  lines: SalesOrderDispatchLine[];
+  dispatchedBy: string;
+  createdAt: string;
+  idempotencyKey?: string;
+}
+
+export interface InventoryReservation {
+  id: string;
+  salesOrderId: string;
+  salesOrderNumber: string;
+  lineId: string;
+  productId: string;
+  warehouseId: string;
+  reservedQty: number;
+  consumedQty: number;
+  releasedQty: number;
+  status: 'Active' | 'Partially Consumed' | 'Consumed' | 'Released';
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface SalesOrderLine {
   id: string;
   productId: string;
   warehouseId: string;
   quantity: number;
+  pickedQty?: number;
   reservedQty: number;
   dispatchedQty: number;
+  unit?: string;
   unitPrice: number;
   discountPercent: number;
   taxPercent: number;
@@ -440,19 +531,47 @@ export interface SalesOrder {
   id: string;
   orderNumber: string;
   customerId: string;
+  warehouseId?: string;
+  customerReference?: string;
+  paymentTerms?: string;
   priceListId?: string;
   priceListName?: string;
   orderDate: string;
   expectedShipmentDate: string;
   status: SalesOrderStatus;
+  fulfilmentStage?: SalesOrderFulfilmentStage;
+  availabilityCheckedAt?: string;
+  availabilityCheckedBy?: string;
+  confirmedAt?: string;
+  confirmedBy?: string;
+  pickingStartedAt?: string;
+  pickingStartedBy?: string;
+  pickedAt?: string;
+  pickedBy?: string;
+  packedAt?: string;
+  packedBy?: string;
+  packingRemarks?: string;
+  packageCount?: number;
+  carrierName?: string;
+  trackingNumber?: string;
+  dispatchedAt?: string;
+  deliveredAt?: string;
+  deliveredBy?: string;
+  cancelledAt?: string;
+  cancelledBy?: string;
+  cancelReason?: string;
+  dispatches?: SalesDispatchRecord[];
+  history?: SalesOrderHistoryEvent[];
   lines: SalesOrderLine[];
   notes: string;
   subtotal: number;
   discountTotal: number;
   taxTotal: number;
+  shippingCharges?: number;
   grandTotal: number;
   createdBy: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface SalesReturnLine {
@@ -618,6 +737,8 @@ export interface InventoryAppState {
   stockLedger: StockLedgerEntry[];
   customers: Customer[];
   salesOrders: SalesOrder[];
+  salesDispatches?: SalesDispatchRecord[];
+  inventoryReservations?: InventoryReservation[];
   salesReturns: SalesReturn[];
   suppliers: Supplier[];
   purchaseOrders: PurchaseOrder[];
@@ -625,4 +746,5 @@ export interface InventoryAppState {
   purchaseReturns: PurchaseReturn[];
   notifications: AppNotification[];
   activities: ActivityLog[];
+  processedIdempotencyKeys?: string[];
 }

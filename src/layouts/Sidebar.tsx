@@ -83,9 +83,16 @@ export const NAV_GROUPS: NavGroup[] = [
     label: 'Sales',
     icon: ShoppingCart,
     items: [
-      { id: 'sales-orders', label: 'Sales Orders' },
+      {
+        id: 'sales-order-list',
+        label: 'Sales Order List',
+        matchRoutes: ['sales-orders'],
+      },
+      { id: 'sales-order-create', label: 'Create Sales Order' },
+      { id: 'sales-order-details', label: 'Sales Order Details' },
+      { id: 'sales-order-fulfilment', label: 'Order Fulfilment' },
+      { id: 'sales-order-history', label: 'Sales Order History' },
       { id: 'customers', label: 'Customers' },
-      { id: 'sales-returns', label: 'Sales Returns' },
     ],
   },
   {
@@ -172,8 +179,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     overview: true,
     'product-master': true,
     inventory: true,
-    sales: false,
     purchases: false,
+    sales: false,
     reports: false,
     settings: false,
   });

@@ -14,6 +14,8 @@ export interface RouteContextPayload {
   duplicateProductId?: string;
   preselectedPoId?: string;
   preselectedWarehouseId?: string;
+  selectedSalesOrderId?: string;
+  editSalesOrderId?: string;
   highlightId?: string;
 }
 

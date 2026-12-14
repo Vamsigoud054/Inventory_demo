@@ -17,7 +17,12 @@ export const SalesReturnsPage: React.FC = () => {
   const returnableOrders = useMemo(
     () =>
       state.salesOrders.filter(
-        (so) => so.status === 'Fulfilled' || so.status === 'Partially Fulfilled'
+        (so) =>
+          so.status === 'Fulfilled' ||
+          so.status === 'Partially Fulfilled' ||
+          so.status === 'Dispatched' ||
+          so.status === 'Partially Dispatched' ||
+          so.status === 'Delivered'
       ),
     [state.salesOrders]
   );

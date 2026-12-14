@@ -3,13 +3,14 @@ import { InventoryAppState, PriceList } from '../types/inventory';
 import { generateId, generateSequenceNumber } from '../utils/formatters';
 import { calculateUnitPrice, getProductBasePrice, normalizePricingMethod } from './priceListService';
 
-export const STORAGE_KEY = 'ayksa_inventory_state_v6';
+export const STORAGE_KEY = 'ayksa_inventory_state_v7';
 const LEGACY_KEYS = [
   'ayksa_inventory_state_v1',
   'ayksa_inventory_state_v2',
   'ayksa_inventory_state_v3',
   'ayksa_inventory_state_v4',
   'ayksa_inventory_state_v5',
+  'ayksa_inventory_state_v6',
 ];
 
 const LEGACY_SEEDED_CATEGORY_IDS = new Set(['CAT-1', 'CAT-2', 'CAT-3', 'CAT-4', 'CAT-5', 'CAT-6']);

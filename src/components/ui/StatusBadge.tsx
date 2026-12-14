@@ -17,6 +17,8 @@ export function resolveStatusTone(status: string): BadgeTone {
     s === 'in stock' ||
     s === 'received' ||
     s === 'fulfilled' ||
+    s === 'dispatched' ||
+    s === 'delivered' ||
     s === 'approved' ||
     s === 'processed' ||
     s === 'completed'
@@ -28,6 +30,8 @@ export function resolveStatusTone(status: string): BadgeTone {
     s.includes('pending') ||
     s.includes('partial') ||
     s.includes('in transit') ||
+    s === 'picking' ||
+    s === 'packed' ||
     s.includes('confirmed')
   ) {
     return 'warning';
